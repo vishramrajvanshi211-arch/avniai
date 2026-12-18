@@ -71,7 +71,7 @@ function getHeroImageStyle(ratio) {
   }
 }
 
-export function renderLandingPage({ page, settings, challengeToken, utm, req, cspNonce = '' }) {
+export function renderLandingPage({ page, settings, challengeToken, utm, req, cspNonce = '', isAdminPreview = false }) {
   const highlights = parseHighlights(page.highlights_json);
   const accent = /^#[0-9a-fA-F]{3,8}$/.test(page.accent_color || '')
     ? page.accent_color
@@ -94,6 +94,7 @@ export function renderLandingPage({ page, settings, challengeToken, utm, req, cs
     minDwellMs: Number(settings.min_dwell_ms || 800),
     hasPixel: Boolean(pixelId),
     turnstileEnabled: shieldMode === 'turnstile' && Boolean(turnstileSiteKey),
+    isAdminPreview: Boolean(isAdminPreview),
     utm,
   });
 
@@ -454,6 +455,24 @@ fbq('track', 'PageView');
     function getCookie(name) {
       var match = document.cookie.match(new RegExp('(?:^|; )' + name + '=([^;]*)'));
       return match ? decodeURIComponent(match[1]) : '';
+    }
+
+    // Record 1 deduplicated human page view via JS beacon (skips admin previews & non-JS scanners)
+    if (!cfg.isAdminPreview && navigator.webdriver !== true && window.screen && window.screen.width >= 100) {
+      fetch('/api/view-beacon', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        keepalive: true,
+        body: JSON.stringify({
+          token: cfg.token,
+          slug: cfg.slug,
+          webdriver: Boolean(navigator.webdriver),
+          screen: { w: window.screen.width, h: window.screen.height },
+          utm: cfg.utm,
+          fbp: getCookie('_fbp'),
+          fbc: getCookie('_fbc'),
+        }),
+      }).catch(function () {});
     }
 
     function showStatus(msg, isErr) {

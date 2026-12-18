@@ -31,27 +31,28 @@ try {
   const h = await fetch(base + '/health').then((r) => r.json());
   assert(h.ok === true, 'health ok');
 
-  // 2. Meta preview crawler isolation
-  const crawlerHtml = await fetch(base + '/', {
-    headers: {
-      'User-Agent': 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',
-    },
-  }).then((r) => r.text());
+  // 2. Meta preview crawler isolation & 1h deduplication
+  const crawlerHeaders = {
+    'User-Agent': 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',
+  };
+  const crawlerHtml = await fetch(base + '/', { headers: crawlerHeaders }).then((r) => r.text());
+  await fetch(base + '/', { headers: crawlerHeaders }); // repeat crawler hit must deduplicate
   assert(crawlerHtml.includes('og:title'), 'crawler gets OG tags');
   assert(!crawlerHtml.includes('t.me/telegram'), 'crawler does NOT see telegram link');
   assert(!crawlerHtml.includes('fbq('), 'crawler does NOT fire Meta Pixel');
 
-  // 3. Bot UA blocked
+  // 3. Bot UA blocked (logged as SCANNER_BLOCKED, not click-fraud)
   const botRes = await fetch(base + '/', {
     headers: { 'User-Agent': 'HeadlessChrome/120.0' },
   });
   assert(botRes.status === 403, 'HeadlessChrome blocked with 403');
 
-  // 4. Mobile browser gets landing page without exposed t.me link
+  // 4. Mobile browser gets landing page without exposed t.me link + JS view beacon deduplicates refreshes
   const mobUA =
     'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Instagram';
   const pageRes = await fetch(base + '/', { headers: { 'User-Agent': mobUA } });
   assert(pageRes.status === 200, 'mobile browser gets 200');
+  const visCookie = (pageRes.headers.get('set-cookie') || '').split(';')[0];
   const pageHtml = await pageRes.text();
   assert(!pageHtml.includes('https://t.me/telegram'), 't.me link NOT exposed in HTML');
   const tokenMatch = pageHtml.match(/"token":"([^"]+)"/);
@@ -63,6 +64,19 @@ try {
     .update('adx:' + payload.n)
     .digest('hex')
     .slice(0, 12);
+
+  // Simulate human browser sending view beacon twice (page refresh) -> should count ONLY 1 view
+  await fetch(base + '/api/view-beacon', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'User-Agent': mobUA, Cookie: visCookie },
+    body: JSON.stringify({ token, slug: 'deals-vip', webdriver: false, screen: { w: 390, h: 844 } }),
+  });
+  const beacon2 = await fetch(base + '/api/view-beacon', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'User-Agent': mobUA, Cookie: visCookie },
+    body: JSON.stringify({ token, slug: 'deals-vip', webdriver: false, screen: { w: 390, h: 844 } }),
+  }).then((r) => r.json());
+  assert(beacon2.deduplicated === true, 'refresh view beacon deduplicated');
 
   // 5. Fast click blocked (< 800ms)
   const fastRes = await fetch(base + '/api/verify-click', {
@@ -157,10 +171,11 @@ try {
     headers: { Cookie: cookie },
   }).then((r) => r.json());
   assert(
-    analytics.funnel.pageViews >= 2 &&
+    analytics.funnel.pageViews === 1 &&
+      analytics.funnel.previewCrawlers === 1 &&
       analytics.funnel.verifiedClicks >= 1 &&
-      analytics.funnel.blockedTotal >= 4,
-    'analytics recorded views, verified, and blocked clicks'
+      analytics.funnel.blockedTotal === 3,
+    'analytics deduplicated views (1), crawlers (1), and isolated scanner noise (blockedTotal=3: fast+replay+honeypot)'
   );
 
   // 10. Settings & Page update via Admin API (including hero_ratio)

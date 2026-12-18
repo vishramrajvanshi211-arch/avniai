@@ -366,10 +366,11 @@ export function renderBuiltinAdminHtml() {
             <button class="btn \${state.days===7?'btn-primary':''}" data-days="7">7d</button>
             <button class="btn \${state.days===30?'btn-primary':''}" data-days="30">30d</button>
             <button id="refreshBtn" class="btn">Refresh</button>
+            <button id="resetStatsBtn" class="btn btn-danger">Reset Stats</button>
           </div>
         </div>
         <div class="grid-4">
-          <div class="card"><div class="muted">Human Page Views</div><div class="kpi-val" style="color:#0284c7;">\${f.pageViews}</div><div class="muted">\${f.previewCrawlers} Meta crawlers isolated</div></div>
+          <div class="card"><div class="muted">Unique Human Views</div><div class="kpi-val" style="color:#0284c7;">\${f.pageViews}</div><div class="muted">\${f.previewCrawlers} Link preview crawlers isolated</div></div>
           <div class="card"><div class="muted">Verified Human Clicks</div><div class="kpi-val" style="color:#059669;">\${f.verifiedClicks}</div><div class="muted">\${f.verifyRate}% pass rate</div></div>
           <div class="card"><div class="muted">Confirmed TG Joins</div><div class="kpi-val" style="color:#229ED9;">\${f.joinedTelegram}</div><div class="muted">Via Bot single-use links</div></div>
           <div class="card"><div class="muted">Fake / Bot Clicks Blocked</div><div class="kpi-val" style="color:#e11d48;">\${f.blockedTotal}</div><div class="muted">\${f.fakeBlockedRate}% filtered • \${f.bannedIps} IPs banned</div></div>
@@ -660,6 +661,14 @@ export function renderBuiltinAdminHtml() {
       });
       const rBtn = document.getElementById('refreshBtn');
       if (rBtn) rBtn.onclick = async () => { await loadData(); render(); toast('Refreshed!'); };
+      const resetBtn = document.getElementById('resetStatsBtn');
+      if (resetBtn) resetBtn.onclick = async () => {
+        if (!confirm('Reset all analytics views, crawler counts, and traffic logs to 0?')) return;
+        await api('/api/admin/clear-logs', { method: 'POST' });
+        await loadData();
+        render();
+        toast('All stats and logs reset to 0!');
+      };
 
       if (state.tab === 'editor') {
         document.getElementById('pageSelect').onchange = (e) => {

@@ -10,6 +10,7 @@ import {
   getClientIp,
   hashValue,
   isIpBanned,
+  verifyAdminSessionCookie,
   verifyChallengeToken,
   verifyTurnstileToken,
 } from '../security.js';
@@ -39,6 +40,10 @@ function parseUtm(query) {
 }
 
 function handleLandingRequest(req, res) {
+  if (req.method === 'HEAD') {
+    return res.status(200).end();
+  }
+
   const slug = req.params.slug || '';
   const page = getLandingPageBySlug(slug);
   if (!page) {
@@ -52,8 +57,7 @@ function handleLandingRequest(req, res) {
   const uaHash = hashValue(ua);
   const deviceType = detectDeviceType(ua);
   const utm = parseUtm(req.query);
-  const fbp = String(req.cookies?._fbp || '').slice(0, 120);
-  const fbc = String(req.cookies?._fbc || '').slice(0, 200);
+  const isAdminPreview = Boolean(verifyAdminSessionCookie(req.cookies?.tg_admin_session));
 
   let sessionId = req.cookies?.tg_vis_sid;
   if (!sessionId || typeof sessionId !== 'string' || sessionId.length < 16) {
@@ -69,73 +73,71 @@ function handleLandingRequest(req, res) {
   const uaClass = classifyUserAgent(ua);
 
   // 1. Ad-network / Social Preview Crawlers: serve clean OpenGraph metadata ONLY (no Pixel, no Telegram link!)
+  // Deduplicate per IP+UA+slug within 1 hour so repeated platform probes don't inflate metrics.
   if (uaClass.kind === 'preview_crawler') {
-    db.prepare(`
-      INSERT INTO visitor_logs (
-        page_slug, session_id, ip_hash, user_agent, device_type,
-        utm_source, utm_medium, utm_campaign, fbclid, bot_score, status, block_reason
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 80, 'PREVIEW_CRAWLER', ?)
-    `).run(
-      page.slug,
-      sessionId,
-      ipHash,
-      ua.slice(0, 300),
-      deviceType,
-      utm.utm_source,
-      utm.utm_medium,
-      utm.utm_campaign,
-      utm.fbclid,
-      uaClass.reason
-    );
+    const recentCrawler = db
+      .prepare(
+        "SELECT id FROM visitor_logs WHERE status = 'PREVIEW_CRAWLER' AND ip_hash = ? AND page_slug = ? AND created_at >= datetime('now', '-60 minutes') LIMIT 1"
+      )
+      .get(ipHash, page.slug);
+    if (!recentCrawler) {
+      db.prepare(`
+        INSERT INTO visitor_logs (
+          page_slug, session_id, ip_hash, user_agent, device_type,
+          utm_source, utm_medium, utm_campaign, fbclid, bot_score, status, block_reason
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 80, 'PREVIEW_CRAWLER', ?)
+      `).run(
+        page.slug,
+        sessionId,
+        ipHash,
+        ua.slice(0, 300),
+        deviceType,
+        utm.utm_source,
+        utm.utm_medium,
+        utm.utm_campaign,
+        utm.fbclid,
+        uaClass.reason
+      );
+    }
     return res.status(200).send(renderCrawlerHtml(page, req));
   }
 
   // 2. Banned IP check
   const banned = isIpBanned(ipHash);
   if (banned) {
-    db.prepare(`
-      INSERT INTO visitor_logs (
-        page_slug, session_id, ip_hash, user_agent, device_type,
-        utm_source, utm_medium, utm_campaign, fbclid, bot_score, status, block_reason
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 100, 'BLOCKED_IP', ?)
-    `).run(
-      page.slug,
-      sessionId,
-      ipHash,
-      ua.slice(0, 300),
-      deviceType,
-      utm.utm_source,
-      utm.utm_medium,
-      utm.utm_campaign,
-      utm.fbclid,
-      banned.reason
-    );
     return res.status(403).send(renderBlockedHtml('Access Restricted', 'Automated or suspicious traffic detected.'));
   }
 
-  // 3. Strict Bot UA blocking
+  // 3. Strict Bot UA blocking on GET (returns 403; passive internet port scanners are logged as SCANNER_BLOCKED, not click-fraud)
   if (uaClass.kind === 'bot' && settings.block_bots_strict === '1') {
-    db.prepare(`
-      INSERT INTO visitor_logs (
-        page_slug, session_id, ip_hash, user_agent, device_type,
-        utm_source, utm_medium, utm_campaign, fbclid, bot_score, status, block_reason
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 95, 'BLOCKED_BOT', ?)
-    `).run(
-      page.slug,
-      sessionId,
-      ipHash,
-      ua.slice(0, 300),
-      deviceType,
-      utm.utm_source,
-      utm.utm_medium,
-      utm.utm_campaign,
-      utm.fbclid,
-      uaClass.reason
-    );
+    const recentScanner = db
+      .prepare(
+        "SELECT id FROM visitor_logs WHERE status = 'SCANNER_BLOCKED' AND ip_hash = ? AND created_at >= datetime('now', '-60 minutes') LIMIT 1"
+      )
+      .get(ipHash);
+    if (!recentScanner) {
+      db.prepare(`
+        INSERT INTO visitor_logs (
+          page_slug, session_id, ip_hash, user_agent, device_type,
+          utm_source, utm_medium, utm_campaign, fbclid, bot_score, status, block_reason
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 95, 'SCANNER_BLOCKED', ?)
+      `).run(
+        page.slug,
+        sessionId,
+        ipHash,
+        ua.slice(0, 300),
+        deviceType,
+        utm.utm_source,
+        utm.utm_medium,
+        utm.utm_campaign,
+        utm.fbclid,
+        uaClass.reason
+      );
+    }
     return res.status(403).send(renderBlockedHtml('Access Restricted', 'Automated requests are not permitted.'));
   }
 
-  // 4. Legitimate browser: issue signed challenge token & log PAGE_VIEW
+  // 4. Legitimate browser: issue signed challenge token (actual PAGE_VIEW is recorded once per session via JS /api/view-beacon)
   const challengeToken = createChallengeToken({
     sessionId,
     ipHash,
@@ -143,31 +145,78 @@ function handleLandingRequest(req, res) {
     slug: page.slug,
   });
 
-  db.prepare(`
-    INSERT INTO visitor_logs (
-      page_slug, session_id, ip_hash, user_agent, device_type,
-      utm_source, utm_medium, utm_campaign, fbclid, fbp, fbc, bot_score, status
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'PAGE_VIEW')
-  `).run(
-    page.slug,
-    sessionId,
-    ipHash,
-    ua.slice(0, 300),
-    deviceType,
-    utm.utm_source,
-    utm.utm_medium,
-    utm.utm_campaign,
-    utm.fbclid,
-    fbp,
-    fbc
-  );
-
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
-  return res.status(200).send(renderLandingPage({ page, settings, challengeToken, utm, req }));
+  return res.status(200).send(renderLandingPage({ page, settings, challengeToken, utm, req, isAdminPreview }));
 }
 
 publicRouter.get('/', handleLandingRequest);
 publicRouter.get('/p/:slug', handleLandingRequest);
+
+// Deduplicated JS Human Page-View Beacon (prevents F5 refresh spam, non-JS scanner noise, and admin self-views)
+publicRouter.post('/api/view-beacon', (req, res) => {
+  if (verifyAdminSessionCookie(req.cookies?.tg_admin_session)) {
+    return res.json({ ok: true, ignored: 'admin_preview' });
+  }
+
+  const ua = req.headers['user-agent'] || '';
+  const uaClass = classifyUserAgent(ua);
+  if (uaClass.kind !== 'browser') {
+    return res.json({ ok: true, ignored: 'non_browser' });
+  }
+
+  const clientIp = getClientIp(req);
+  const ipHash = hashValue(clientIp);
+  const uaHash = hashValue(ua);
+  const { token, slug, webdriver, screen, utm = {}, fbp = '', fbc = '' } = req.body || {};
+
+  if (webdriver === true || !screen || Number(screen.w) < 100 || Number(screen.h) < 100) {
+    return res.json({ ok: true, ignored: 'headless' });
+  }
+
+  const tokenCheck = verifyChallengeToken(token, { ipHash, uaHash, consume: false });
+  if (!tokenCheck.valid) {
+    return res.status(403).json({ ok: false });
+  }
+
+  const page = getLandingPageBySlug(slug);
+  if (!page) return res.status(404).json({ ok: false });
+
+  const sessionId = tokenCheck.payload.s;
+
+  // Deduplicate: at most 1 PAGE_VIEW per session OR per IP+slug within 30 minutes
+  const existing = db
+    .prepare(
+      `SELECT id FROM visitor_logs
+       WHERE status = 'PAGE_VIEW' AND page_slug = ?
+         AND (session_id = ? OR ip_hash = ?)
+         AND created_at >= datetime('now', '-30 minutes')
+       LIMIT 1`
+    )
+    .get(page.slug, sessionId, ipHash);
+
+  if (!existing) {
+    db.prepare(`
+      INSERT INTO visitor_logs (
+        page_slug, session_id, ip_hash, user_agent, device_type,
+        utm_source, utm_medium, utm_campaign, fbclid, fbp, fbc, bot_score, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'PAGE_VIEW')
+    `).run(
+      page.slug,
+      sessionId,
+      ipHash,
+      ua.slice(0, 300),
+      detectDeviceType(ua),
+      String(utm.utm_source || '').slice(0, 120),
+      String(utm.utm_medium || '').slice(0, 120),
+      String(utm.utm_campaign || '').slice(0, 120),
+      String(utm.fbclid || '').slice(0, 200),
+      String(fbp || '').slice(0, 120),
+      String(fbc || '').slice(0, 200)
+    );
+  }
+
+  return res.json({ ok: true, deduplicated: Boolean(existing) });
+});
 
 // Honeypot endpoint for bots that scrape hidden links
 publicRouter.get('/api/trap-link', (req, res) => {

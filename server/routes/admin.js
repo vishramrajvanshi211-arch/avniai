@@ -255,6 +255,12 @@ adminRouter.post('/clear-bans', requireAdmin, (_req, res) => {
   return res.json({ ok: true });
 });
 
+adminRouter.post('/clear-logs', requireAdmin, (_req, res) => {
+  db.prepare('DELETE FROM visitor_logs').run();
+  db.prepare('DELETE FROM blocked_ips').run();
+  return res.json({ ok: true });
+});
+
 // Settings CRUD
 adminRouter.get('/settings', requireAdmin, (_req, res) => {
   return res.json({ settings: getAllSettings() });
