@@ -1,0 +1,34 @@
+{
+  "name": "adshield-telegram-landing",
+  "version": "1.0.0",
+  "description": "Anti-fake-click Telegram join landing page with AdNex-style shield, Meta CAPI, Telegram Bot unique invites, SQLite database, and Admin Panel.",
+  "type": "module",
+  "main": "server/index.js",
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "test": "node test/verify.mjs",
+    "build": "echo \"Build ready (built-in Pearl Frost UI)\"",
+    "build:react": "vite build --config admin-ui/vite.config.js",
+    "dev:admin": "vite --config admin-ui/vite.config.js"
+  },
+  "dependencies": {
+    "cookie-parser": "^1.4.7",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "helmet": "^9.0.0",
+    "multer": "^2.5.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "tailwindcss": "^4.1.0",
+    "vite": "^6.1.0"
+  }
+}
